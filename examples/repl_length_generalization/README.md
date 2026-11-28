@@ -11,15 +11,24 @@ with a Qwen3.5-4B root, frozen children, OpenEnv's Python REPL, and TRL GRPO.
 loads data and grades submissions, with adapted reference graders attributed in the source. `report.py`
 compares matched evaluations and plots saved trainer rewards.
 
+## Prepare the HF Jobs bucket
+
+Run from this directory.
+
+```sh
+hf auth login
+BUCKET="<your-username>/repl-length-generalization"
+hf buckets create "$BUCKET" --private
+hf buckets sync . "hf://buckets/$BUCKET/recipe" --exclude '__pycache__/*'
+```
+
 ## Run the 4K OOLONG pilot on one GPU
 
-Stage this directory in a private HF bucket and put the SFT adapter in the bucket's `epoch-one/` directory.
+Put the SFT adapter in the bucket's `epoch-one/` directory.
 The job uses one A100 for training, root generation, and the frozen child endpoint. It uses the image's
 `patch` command to configure its isolated REPL worker and to load a patched copy of pinned TRL 1.18.0.
 
 ```sh
-BUCKET="<your-username>/repl-length-generalization"
-hf buckets sync . "hf://buckets/$BUCKET/recipe" --exclude '__pycache__/*'
 hf jobs run --flavor a100-large --timeout 55m \
   -v "hf://buckets/$BUCKET:/work:rw" ghcr.io/astral-sh/uv:python3.12-bookworm \
   bash /work/recipe/run_grpo_job.sh /work/recipe /work/4k-pilot /work/epoch-one \
@@ -39,16 +48,10 @@ merging the GRPO adapter. Trackio files are saved alongside the checkpoint in th
 
 ## Run with a separate child server
 
-Run from this directory. Use an `hf` CLI with [Jobs network groups](https://huggingface.co/docs/hub/jobs-configuration#network-groups).
-Log in to submit Jobs and create a private output bucket. The child endpoint is reachable within the Jobs network,
-and the training recipe does not pass a Hub token into the containers.
+Use an `hf` CLI with [Jobs network groups](https://huggingface.co/docs/hub/jobs-configuration#network-groups).
+The child endpoint is reachable within the Jobs network.
 
 ```sh
-hf auth login
-BUCKET="<your-username>/repl-length-generalization"
-hf buckets create "$BUCKET" --private
-hf buckets sync . "hf://buckets/$BUCKET/recipe" --exclude '__pycache__/*'
-
 hf jobs run --detach --flavor a10g-small --timeout 6h \
   --network-group repl-length --network-alias child vllm/vllm-openai:v0.29.0 \
   vllm serve Qwen/Qwen3.5-4B --host 0.0.0.0 --port 8001 --max-model-len 8192

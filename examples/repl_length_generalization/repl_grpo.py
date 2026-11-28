@@ -1,6 +1,7 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = [
+#   "flash-linear-attention[cuda]==0.6.0",
 #   "trl[vllm,peft]==1.18.0",
 #   "transformers==5.24.1",
 #   "vllm==0.29.0",
@@ -61,15 +62,6 @@ a focused instruction and just the context slice it needs. For example:
     second = rlm_query(instruction + block_b, blocking=False)
 Use a later tool call to collect child replies with rlm_wait(handle, timeout_s=30).
 Keep child replies in variables and use Python to combine them.
-"""
-
-COMPACT_OOLONG_PROMPT = """Keep REPL output short. Print counts and at most two sample rows.
-Keep the full rows, batches, and child replies in Python variables. Once you know
-the input shape, move on to processing the rows. When delegating, launch at most
-four children at a time. In the next tool call, wait on those handles and use the
-replies to update your aggregate before launching the next group. If a wait times
-out, wait on the same handle again before launching more work. Keep going until
-you have the requested aggregate, then submit it with print(FINAL(answer)).
 """
 
 BATCHED_OOLONG_PROMPT = """For a single subtask, use reply = rlm_query(prompt) to wait for its answer.
@@ -413,8 +405,7 @@ def run(args):
     training = args.command == "train"
     records = [] if not training or args.record_rollouts else None
     generations = ROLLOUTS_PER_QUESTION if training else args.rollouts_per_question
-    sample_training = not training and args.training_split
-    root_thinking = args.root_thinking
+    training_split = training or args.training_split
     child_server = None
     system_prompt = ROOT_PROMPT
     batched_oolong = args.batched_oolong
@@ -429,23 +420,20 @@ def run(args):
             BATCHED_OOLONG_PROMPT if batched_oolong else MANAGED_PROMPT
         )
     observation_tokenizer = None
-    if args.compact_oolong or batched_oolong:
+    if batched_oolong:
         from transformers import AutoTokenizer
 
-        if not batched_oolong:
-            system_prompt += "\n" + COMPACT_OOLONG_PROMPT
         observation_tokenizer = AutoTokenizer.from_pretrained(args.model)
     limit = args.steps * args.questions_per_step if training else args.questions
     length = "short" if training else args.length
-    oolong_tokens = args.oolong_context_tokens
     questions = load_examples(
         args.benchmark,
         length,
         limit,
         args.seed,
         system_prompt,
-        training=training or sample_training,
-        oolong_tokens=oolong_tokens,
+        training=training_split,
+        oolong_tokens=args.oolong_context_tokens,
     )
     if args.expected_manifest is not None:
         manifest = json.loads(args.expected_manifest.read_text())
@@ -459,10 +447,8 @@ def run(args):
         ]
         if selected != manifest["examples"]:
             raise ValueError("Question selection differs from the pinned manifest.")
-    if sample_training and len(questions) != args.questions:
-        raise ValueError(
-            f"Expected {args.questions} questions, found {len(questions)}."
-        )
+    if not training and training_split and len(questions) != limit:
+        raise ValueError(f"Expected {limit} questions, found {len(questions)}.")
     with ExitStack() as envs:
 
         def environment_factory():
@@ -496,7 +482,7 @@ def run(args):
                     loss_mask = batch["completion_mask"].bool()
                     if "tool_mask" in batch:
                         loss_mask = loss_mask & batch["tool_mask"].bool()
-                    trainable = loss_mask.any(dim=1)
+                    token_counts = loss_mask.sum(dim=1)
                     generated_records = records[first:]
                     if [row["id"] for row in generated_records] != [
                         row["example_id"] for row in inputs
@@ -507,7 +493,7 @@ def run(args):
                     for row, diagnostics, token_count, advantage in zip(
                         generated_records,
                         self._openenv_rollout_diagnostics,
-                        loss_mask.sum(dim=1).tolist(),
+                        token_counts.tolist(),
                         batch["advantages"].tolist(),
                         strict=True,
                     ):
@@ -516,16 +502,19 @@ def run(args):
                             "trainable_tokens": token_count,
                             "advantage": advantage,
                         }
-                    rollout_batches.append(
-                        {
-                            "optimizer_step": self.state.global_step + 1,
-                            "rollouts": trainable.numel(),
-                            "trainable_tokens": int(loss_mask.sum().item()),
-                            "positive_advantage_rollouts_with_trainable_tokens": int(
-                                (trainable & (batch["advantages"] > 0)).sum().item()
-                            ),
-                        }
-                    )
+                    if training:
+                        rollout_batches.append(
+                            {
+                                "optimizer_step": self.state.global_step + 1,
+                                "rollouts": token_counts.numel(),
+                                "trainable_tokens": int(token_counts.sum().item()),
+                                "positive_advantage_rollouts_with_trainable_tokens": int(
+                                    ((token_counts > 0) & (batch["advantages"] > 0))
+                                    .sum()
+                                    .item()
+                                ),
+                            }
+                        )
                     return batch
 
             trainer_type = RecordingGRPOTrainer
@@ -550,7 +539,7 @@ def run(args):
                 * (args.questions_per_step if training else 1),
                 gradient_checkpointing=training,
                 per_device_eval_batch_size=1 if training else args.eval_batch_size,
-                chat_template_kwargs={"enable_thinking": root_thinking},
+                chat_template_kwargs={"enable_thinking": args.root_thinking},
                 temperature=TEMPERATURE,
                 max_completion_length=MAX_COMPLETION_LENGTH,
                 max_tool_calling_iterations=MAX_TURNS,
@@ -608,11 +597,15 @@ def run(args):
             trainer_metrics = trainer.evaluate()
 
     if records is not None:
-        ids = questions["example_id"]
-        counts = Counter(row["id"] for row in records)
-        if not training and counts != {question_id: generations for question_id in ids}:
-            raise RuntimeError("Evaluation produced an unexpected number of rollouts.")
-        order = {question_id: index for index, question_id in enumerate(ids)}
+        if not training:
+            ids = questions["example_id"]
+            counts = Counter(row["id"] for row in records)
+            if counts != {question_id: generations for question_id in ids}:
+                raise RuntimeError(
+                    "Evaluation produced an unexpected number of rollouts."
+                )
+            order = {question_id: index for index, question_id in enumerate(ids)}
+            records.sort(key=lambda row: order[row["id"]])
         bundle = {
             "model": args.model,
             "benchmark": args.benchmark,
@@ -627,22 +620,19 @@ def run(args):
                 "max_turns": MAX_TURNS,
                 "max_completion_length": MAX_COMPLETION_LENGTH,
                 "child_generation_tokens": CHILD_GENERATION_TOKENS,
-                "oolong_context_tokens": oolong_tokens,
+                "oolong_context_tokens": args.oolong_context_tokens,
             },
-            "split": "training" if training or sample_training else "held-out",
+            "split": "training" if training_split else "held-out",
             "rollouts_per_question": generations,
             "trainer_metrics": trainer_metrics,
-            "episodes": records
-            if training
-            else sorted(records, key=lambda row: order[row["id"]]),
+            "episodes": records,
         }
         if training:
             bundle["verification"] = verification
-        if observation_tokenizer is not None:
-            bundle["protocol"]["max_observation_tokens"] = COMPACT_OBSERVATION_TOKENS
         if batched_oolong:
+            bundle["protocol"]["max_observation_tokens"] = COMPACT_OBSERVATION_TOKENS
             bundle["protocol"]["children_per_wave"] = CHILDREN_PER_WAVE
-        if root_thinking:
+        if args.root_thinking:
             bundle["protocol"]["root_thinking"] = True
         args.output_dir.mkdir(parents=True, exist_ok=True)
         name = "training-rollouts.json" if training else "evaluation.json"
@@ -688,9 +678,7 @@ def main():
     for command in (train, evaluate):
         command.add_argument("--root-thinking", action="store_true")
         command.add_argument("--expected-manifest", type=Path)
-        oolong_mode = command.add_mutually_exclusive_group()
-        oolong_mode.add_argument("--compact-oolong", action="store_true")
-        oolong_mode.add_argument("--batched-oolong", action="store_true")
+        command.add_argument("--batched-oolong", action="store_true")
         command.add_argument(
             "--oolong-context-tokens",
             type=int,
@@ -733,12 +721,8 @@ def main():
         if args.training_split and args.length != "short":
             parser.error("The training split is available only for short contexts.")
     if args.command != "merge":
-        if (args.compact_oolong or args.batched_oolong) and (
-            args.benchmark != "oolong" or args.no_children
-        ):
-            parser.error(
-                "The OOLONG rollout modes require OOLONG with children enabled."
-            )
+        if args.batched_oolong and (args.benchmark != "oolong" or args.no_children):
+            parser.error("--batched-oolong requires OOLONG with children enabled.")
         if args.oolong_context_tokens is not None and (
             args.benchmark != "oolong" or args.oolong_context_tokens < 1
         ):

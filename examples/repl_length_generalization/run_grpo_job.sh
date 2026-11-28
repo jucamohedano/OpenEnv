@@ -30,7 +30,7 @@ from pathlib import Path
 source = Path(sys.argv[1]).read_text().split('# /// script\n', 1)[1].split('# ///\n', 1)[0]
 print('\n'.join(tomllib.loads('\n'.join(line.removeprefix('# ') for line in source.splitlines()))['dependencies']))
 PY
-uv pip install --python "$python" -r "$work/requirements.txt" 'flash-linear-attention[cuda]==0.6.0'
+uv pip install --python "$python" -r "$work/requirements.txt"
 
 executor=$("$python" -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("repl_env").origin).parent / "server/python_executor.py")')
 patch --batch --quiet --fuzz=0 "$executor" "$example/patches/repl-code-timeout.patch"

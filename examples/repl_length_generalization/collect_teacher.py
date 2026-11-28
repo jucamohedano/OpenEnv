@@ -203,7 +203,7 @@ def _execute_tool(episode, call):
     try:
         arguments = json.loads(function["arguments"])
     except (TypeError, ValueError):
-        return "Pass a JSON object with a string code field."
+        arguments = None
     if not isinstance(arguments, dict) or not isinstance(arguments.get("code"), str):
         return "Pass a JSON object with a string code field."
     return episode.execute_code(arguments["code"])

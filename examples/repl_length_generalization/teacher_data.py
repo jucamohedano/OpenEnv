@@ -1,11 +1,10 @@
 """Prepare matched short OOLONG tasks and audit returned child labels."""
 
 import ast
-import hashlib
 import json
 from random import Random
 
-from benchmarks import DATASET_REVISIONS, INSTRUCTIONS
+from benchmarks import INSTRUCTIONS, is_training_context, load_oolong_rows
 
 
 LABEL_CODES = {
@@ -70,32 +69,20 @@ def gold_by_row(context, labeled_context):
 
 def load_teacher_tasks(questions, seed, context_tokens, root_prompt):
     """Choose whole-window questions and prefer distinct contexts and task families."""
-    from datasets import load_dataset
-
-    rows = load_dataset(
-        "oolongbench/oolong-synth",
-        revision=DATASET_REVISIONS["oolong"],
-        split="validation",
-        streaming=True,
-        filters=[("dataset", "=", "trec_coarse"), ("context_len", "=", context_tokens)],
-        columns=[
-            "id",
+    rows = load_oolong_rows(
+        context_tokens,
+        extra_columns=(
             "context_window_id",
-            "context_window_text",
             "context_window_text_with_labels",
-            "question",
-            "answer",
-            "answer_type",
-            "dataset",
             "task",
             "input_subset",
-        ],
+        ),
     )
     eligible = []
     for row in rows:
         context = row["context_window_text"]
         if (
-            hashlib.sha256(context.encode()).digest()[0] < 204
+            is_training_context(context)
             and str(row["input_subset"]).lower() == "false"
             and row["task"]
             in {"TASK_TYPE.NUMERIC_ONE_CLASS", "TASK_TYPE.RELATIVE_FREQ"}

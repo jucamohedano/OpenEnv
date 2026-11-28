@@ -396,16 +396,15 @@ def _graphwalks(length):
         yield str(index), question, context, {"nodes": row["answer_nodes"]}
 
 
-def _oolong(length, *, context_tokens=None):
+def load_oolong_rows(context_tokens, *, extra_columns=()):
     from datasets import load_dataset
 
-    tokens = context_tokens or (32768 if length == "short" else 262144)
-    data = load_dataset(
+    return load_dataset(
         "oolongbench/oolong-synth",
         revision=DATASET_REVISIONS["oolong"],
         split="validation",
         streaming=True,
-        filters=[("dataset", "=", "trec_coarse"), ("context_len", "=", tokens)],
+        filters=[("dataset", "=", "trec_coarse"), ("context_len", "=", context_tokens)],
         columns=[
             "id",
             "dataset",
@@ -414,9 +413,14 @@ def _oolong(length, *, context_tokens=None):
             "answer",
             "answer_type",
             "context_window_text",
+            *extra_columns,
         ],
     )
-    for row in data:
+
+
+def _oolong(length, *, context_tokens=None):
+    tokens = context_tokens or (32768 if length == "short" else 262144)
+    for row in load_oolong_rows(tokens):
         grading = {
             key: row[key] for key in ("answer", "answer_type", "dataset", "question")
         }
@@ -444,6 +448,11 @@ def _longbenchpro(length):
             yield row["id"], row["question_nonthinking"], row["context"], grading
 
 
+def is_training_context(context):
+    """Keep all questions about the same context in the same partition."""
+    return hashlib.sha256(context.encode()).digest()[0] < 204
+
+
 def load_examples(
     benchmark, length, limit, seed, system_prompt, *, training=False, oolong_tokens=None
 ):
@@ -466,9 +475,7 @@ def load_examples(
         # Use the context rather than its row ID so repeated questions about the
         # same input go to the same partition.
         pool = (
-            example
-            for example in pool
-            if (hashlib.sha256(example[2].encode()).digest()[0] < 204) == training
+            example for example in pool if is_training_context(example[2]) == training
         )
     for index, example in enumerate(pool):
         if index < limit:
