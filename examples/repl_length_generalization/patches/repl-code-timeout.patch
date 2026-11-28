@@ -1,0 +1,24 @@
+--- a/repl_env/server/python_executor.py
++++ b/repl_env/server/python_executor.py
+@@ -170,6 +170,9 @@
+                     "imports": self.allowed_imports,
+                     "uid": uid,
+                     "max_output_length": self.max_output_length,
++                    "timeout_seconds": int(
++                        os.environ.get("REPL_CODE_EXECUTION_TIMEOUT_SECONDS", "30")
++                    ),
+                 }
+             ).encode()
+         )
+@@ -327,7 +330,10 @@
+     _prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+     max_output_length = config["max_output_length"]
+-    executor = LocalPythonExecutor(additional_authorized_imports=config["imports"])
++    executor = LocalPythonExecutor(
++        additional_authorized_imports=config["imports"],
++        timeout_seconds=config["timeout_seconds"],
++    )
+     user_variables: set[str] = set()
+
+     def call_server(name: str) -> Callable[..., Any]:

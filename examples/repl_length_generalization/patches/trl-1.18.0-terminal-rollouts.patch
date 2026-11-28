@@ -1,0 +1,133 @@
+--- grpo_trainer.py
++++ grpo_trainer.py
+@@ -2080,6 +2080,7 @@
+         iteration_num = 0
+
+         while idxs_with_tool and iteration_num < self.max_tool_calling_iterations:
++            terminal_indices = set()
+             prompt_completion_tools = [prompts[i] for i in idxs_with_tool]  # select only prompts that need tool calls
+             # Snapshot state so we can rollback tool results that would exceed max_completion_length
+             completions_len_before = [len(completions[i]) for i in idxs_with_tool]
+@@ -2118,6 +2119,16 @@
+                         name = tool_call.get("name", "unknown")
+                         tool_call_results.append((name, {"error": f"Unsupported tool call type: {tool_call['type']}"}))
+
++                    env = self.environments[idx_with_tool] if self.environments else None
++                    stop_reason = getattr(env, "_rollout_stop_reason", None)
++                    if stop_reason is not None and (reason := stop_reason()) is not None:
++                        self._openenv_stop_reasons[idx_with_tool] = reason
++                        terminal_indices.add(idx_with_tool)
++                        break
++
++                if idx_with_tool in terminal_indices:
++                    continue
++
+                 if async_coros:
+
+                     async def _run_async_tools(async_coros):
+@@ -2149,6 +2160,17 @@
+                                 tool_images[idx_with_tool].append(part["image"])
+                     prompt_completion_tool.append(tool_message)
+                     completions[idx_with_tool].append(tool_message)
++
++            # Keep the sampled submission tool call. A terminal REPL observation
++            # needs no acknowledgement tokens or follow-up model generation.
++            if terminal_indices:
++                keep = [i for i, index in enumerate(idxs_with_tool) if index not in terminal_indices]
++                idxs_with_tool = [idxs_with_tool[i] for i in keep]
++                completions_len_before = [completions_len_before[i] for i in keep]
++                tool_images_len_before = [tool_images_len_before[i] for i in keep]
++                prompts_len_before = [prompts_len_before[i] for i in keep]
++                if not idxs_with_tool:
++                    break
+
+             # Build token IDs by concatenation: prompt + completion + tool_suffix.
+             prompt_completion_tool_ids = []
+@@ -2183,6 +2205,11 @@
+             for idx in range(len(idxs_with_tool)):
+                 if overlong[idx]:
+                     idx_with_tool = idxs_with_tool[idx]
++                    self._openenv_stop_reasons[idx_with_tool] = (
++                        "rollout_token_budget"
++                        if len(prompt_completion_tool_ids[idx]) - len(prompt_ids[idx_with_tool]) > self.max_completion_length
++                        else "inference_window"
++                    )
+                     del completions[idx_with_tool][completions_len_before[idx] :]
+                     del tool_images[idx_with_tool][tool_images_len_before[idx] :]
+                     del prompts[idx_with_tool][prompts_len_before[idx] :]
+@@ -2263,6 +2290,7 @@
+                 completion_tool_length = len(prompt_completion_tool_ids[idx]) - len(prompt_ids[idx_with_tool])
+                 excess_length = completion_tool_length + len(post_tool_ids[idx]) - self.max_completion_length
+                 if excess_length > 0:
++                    self._openenv_stop_reasons[idx_with_tool] = "rollout_token_budget"
+                     new_len = len(post_tool_ids[idx]) - excess_length
+                     post_tool_ids[idx] = post_tool_ids[idx][:new_len]
+                     if logprobs is not None:
+@@ -2319,6 +2347,11 @@
+             tool_calls = [tool_call for tool_call in tool_calls if tool_call]
+             iteration_num += 1
+
++        if iteration_num >= self.max_tool_calling_iterations:
++            for idx in idxs_with_tool:
++                if self._openenv_stop_reasons[idx] is None:
++                    self._openenv_stop_reasons[idx] = "tool_turn_limit"
++
+         return (
+             tool_mask,
+             completions,
+@@ -2336,6 +2369,7 @@
+
+         # Copy the prompts to avoid modifying the original list
+         prompts = copy.deepcopy(prompts)
++        self._openenv_stop_reasons = [None] * len(prompts)
+
+         if self.rollout_func is not None:
+             # Keep vLLM weights in sync for custom rollouts that rely on vLLM utilities.
+@@ -2439,9 +2473,33 @@
+         self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
+         self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
+
+-        # Identify sequences that terminated with EOS and log their lengths
++        # An accepted REPL submission is a terminal event even if the sampled
++        # tool-call turn did not end in EOS. Other completions retain TRL's EOS
++        # check and explicit tool/sequence cap failures count as truncation.
+         eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
+-        is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids], device=device)
++        self._openenv_rollout_diagnostics = []
++        for ids, reason, prompt in zip(completion_ids, self._openenv_stop_reasons, prompt_ids, strict=True):
++            last_token = ids[-1] if ids else None
++            ended_cleanly = last_token in eos_and_pad
++            truncated = reason != "accepted_final" and (reason is not None or not ended_cleanly)
++            if reason is None:
++                if ended_cleanly:
++                    reason = "model_stop"
++                elif len(ids) >= self.max_completion_length:
++                    reason = "rollout_token_budget"
++                else:
++                    reason = "missing_eos"
++            self._openenv_rollout_diagnostics.append({
++                "stop_reason": reason,
++                "last_token_id": last_token,
++                "ended_with_eos": last_token in self.eos_token_ids,
++                "prompt_tokens": len(prompt),
++                "rollout_tokens": len(ids),
++                "truncated": truncated,
++            })
++        is_truncated = torch.tensor(
++            [row["truncated"] for row in self._openenv_rollout_diagnostics], dtype=torch.bool, device=device
++        )
+         agg_is_truncated = self.accelerator.gather(is_truncated)
+         self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
+         term_completion_lengths = agg_completion_lengths[~agg_is_truncated]
+@@ -2649,8 +2707,9 @@
+
+         # If mask_truncated_completions is enabled, zero out truncated completions for attention and loss masking
+         if self.mask_truncated_completions:
+-            eos_and_pad = [*self.eos_token_ids, self._tokenizer.pad_token_id]
+-            is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids_list], device=device)
++            is_truncated = torch.tensor(
++                [row["truncated"] for row in self._openenv_rollout_diagnostics], dtype=torch.bool, device=device
++            )
+             # Mask completion_mask for attention masking
+             completion_mask = completion_mask * (~is_truncated).unsqueeze(1).int()
+             # Also mask tool_mask for consistency in multi-turn training
